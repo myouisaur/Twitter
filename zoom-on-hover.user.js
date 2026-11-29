@@ -2,7 +2,7 @@
 // @name         [Twitter] Image Zoom on Hover
 // @namespace    https://github.com/myouisaur/Twitter
 // @icon         https://twitter.com/favicon.ico
-// @version      6.7
+// @version      6.8
 // @description  Automatically enlarges images and videos on hover for a seamless browsing experience.
 // @author       Xiv
 // @match        *://*.twitter.com/*
@@ -54,8 +54,14 @@
             VIEWER_IMAGE: '[aria-label*="Image"]',
             NOT_MEDIA: '[aria-label="Profile"], svg',
             // Buttons from the other Xiv scripts that float over media; hovering them dismisses the zoom
-            OWN_CONTROLS: '.xiv-btn-container'
+            OWN_CONTROLS: '.xiv-btn-container',
+            // Only X's previous layout carries these; the current one has neither
+            LEGACY_NAV_SIGNAL: '[data-testid^="AppTabBar_"]'
         },
+
+        // Layouts X flips between (sometimes without a reload)
+        LAYOUTS: { MODERN: 'modern', LEGACY: 'legacy' },
+        LAYOUT_DATA_KEY: 'xivLayout',
 
         // URL Patterns
         PATTERNS: {
@@ -120,6 +126,10 @@
             BRAND_PROBES: [
                 { className: 'bg-btn-brand', property: 'backgroundColor' },
                 { className: 'text-brand', property: 'color' }
+            ],
+            // The previous layout has no brand classes; its unread badges and dots are painted in the accent color
+            LEGACY_ACCENT_SOURCES: [
+                { selector: '[aria-label$="unread items"]', property: 'backgroundColor' }
             ]
         },
 
@@ -350,14 +360,35 @@
             root.style.setProperty(CONFIG.STYLE.ON_ACCENT_VAR, this.readableOn(color));
         },
 
-        // X paints its brand color through utility classes, so a hidden probe wearing the class reveals it
+        // Computed value a style property takes on a hidden element wearing the given classes
+        measureProbe(className, property) {
+            const attrs = { 'aria-hidden': 'true' };
+            if (className) attrs.className = className;
+            const probe = Utils.createElement('span', attrs);
+            probe.style.cssText = 'position:absolute;width:0;height:0;visibility:hidden;pointer-events:none;';
+            document.body.appendChild(probe);
+            const value = window.getComputedStyle(probe)[property];
+            probe.remove();
+            return value;
+        },
+
+        // X paints its brand color through utility classes, so a hidden probe wearing the class reveals it.
+        // A class that does not exist leaves the probe with whatever the page gives every element (for example the
+        // text color), so a result identical to a plain element's is rejected as "class not found".
         readBrandColor() {
             for (const { className, property } of CONFIG.STYLE.BRAND_PROBES) {
-                const probe = Utils.createElement('span', { className, 'aria-hidden': 'true' });
-                probe.style.cssText = 'position:absolute;width:0;height:0;visibility:hidden;pointer-events:none;';
-                document.body.appendChild(probe);
-                const color = window.getComputedStyle(probe)[property];
-                probe.remove();
+                const color = this.measureProbe(className, property);
+                const isClassMissing = color === this.measureProbe('', property);
+                if (!isClassMissing && Settings.isValidColor(color) && this.toRgb(color)) return color;
+            }
+            return this.readLegacyAccent();
+        },
+
+        readLegacyAccent() {
+            for (const { selector, property } of CONFIG.STYLE.LEGACY_ACCENT_SOURCES) {
+                const el = document.querySelector(selector);
+                if (!el) continue;
+                const color = window.getComputedStyle(el)[property];
                 if (Settings.isValidColor(color) && this.toRgb(color)) return color;
             }
             return null;
@@ -1067,6 +1098,17 @@
     }
 
     // ---------------------------------------------------------------
+    // LAYOUT (X's current design or its previous one)
+    // ---------------------------------------------------------------
+    const Layout = {
+        // The previous layout marks its menu with role="navigation" and AppTabBar_* test IDs; the current one has neither
+        detect(nav) {
+            const legacy = nav.hasAttribute('role') || Boolean(nav.querySelector(S.LEGACY_NAV_SIGNAL));
+            return legacy ? CONFIG.LAYOUTS.LEGACY : CONFIG.LAYOUTS.MODERN;
+        }
+    };
+
+    // ---------------------------------------------------------------
     // SIDEBAR TOGGLE (copies a native sidebar item so it matches X's own look)
     // ---------------------------------------------------------------
     const SidebarToggle = {
@@ -1127,7 +1169,7 @@
         },
 
         // Builds the toggle from a native item: same classes, same two-part layout (icon, then label)
-        build(template) {
+        build(template, layout) {
             const button = Utils.createElement('button', {
                 id: CONFIG.IDS.TOGGLE,
                 type: 'button',
@@ -1137,6 +1179,7 @@
                 'aria-label': CONFIG.LABELS.TOGGLE_ARIA,
                 title: `Image zoom on hover (tap ${CONFIG.TOGGLE_HOTKEY} to switch)`
             });
+            button.dataset[CONFIG.LAYOUT_DATA_KEY] = layout;
             for (const child of template.children) button.appendChild(child.cloneNode(true));
             button.querySelectorAll('[id]').forEach((node) => node.removeAttribute('id'));
 
@@ -1145,7 +1188,7 @@
 
             const [iconWrap, labelWrap] = pill.children;
             while (iconWrap.children.length > 1) iconWrap.lastElementChild.remove();
-            (iconWrap.firstElementChild || iconWrap).replaceChildren(this.createIcon());
+            this.placeIcon(iconWrap);
             labelWrap.classList.add(C.LABEL_SLOT);
             labelWrap.replaceChildren(this.createBar());
 
@@ -1156,6 +1199,19 @@
             button.addEventListener('click', this.onClick);
             button.addEventListener('mouseenter', () => Theme.refreshDebounced());
             return button;
+        },
+
+        // The previous layout puts a bare <svg> in the icon slot; filling it would nest one svg inside another and
+        // shrink the icon, so it is swapped out instead, keeping X's classes so size and position match the other rows
+        placeIcon(iconWrap) {
+            const host = iconWrap.firstElementChild;
+            const icon = this.createIcon();
+            if (host && host instanceof SVGElement) {
+                icon.setAttribute('class', `${host.getAttribute('class') || ''} ${C.INNER_SVG}`.trim());
+                host.replaceWith(icon);
+                return;
+            }
+            (host || iconWrap).replaceChildren(icon);
         },
 
         onClick: Utils.guarded('Sidebar', function (event) {
@@ -1216,10 +1272,12 @@
 
         ensure() {
             const nav = Utils.findFirst(S.NAV);
+            const layout = nav ? Layout.detect(nav) : null;
             const placed = this.button && this.button.isConnected;
+            const layoutMatches = !nav || this.button?.dataset[CONFIG.LAYOUT_DATA_KEY] === layout;
 
-            // Already in the menu X is showing; only make sure the watchers still follow it
-            if (placed && (!nav || nav.contains(this.button))) {
+            // Already in the menu X is showing, built for the layout X is showing; only keep the watchers following it
+            if (placed && layoutMatches && (!nav || nav.contains(this.button))) {
                 const menu = this.button.parentElement;
                 if (menu && menu.parentElement !== this.watchedParent) this.watch(menu);
                 return true;
@@ -1229,7 +1287,7 @@
             const template = Utils.findFirst(S.NAV_TEMPLATE, nav);
             if (!template) return this.waitForSidebar('Could not find a sidebar item to copy the look from.');
 
-            const button = this.build(template);
+            const button = this.build(template, layout);
             if (!button) return this.waitForSidebar('The sidebar items are laid out differently than expected.');
 
             // Copies left in a menu X no longer shows would otherwise pile up
@@ -1239,7 +1297,7 @@
             this.stopWaiting();
             this.watch(nav);
             Theme.refresh(true);
-            Logger.log('Sidebar', 'Toggle added.');
+            Logger.log('Sidebar', `Toggle added for the ${layout} layout.`);
             return true;
         },
 
