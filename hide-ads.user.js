@@ -2,7 +2,7 @@
 // @name         [Twitter] Hide Ads
 // @namespace    https://github.com/myouisaur/Twitter
 // @icon         https://www.x.com/favicon.ico
-// @version      2.0
+// @version      2.1
 // @description  Finds ads and posts with links to other sites on X (Twitter), marks each clearly, and lets you lock or hide them.
 // @author       Xiv
 // @match        *://*.x.com/*
@@ -44,6 +44,8 @@
         DOMAIN_PATTERN: /[a-z0-9-]+(?:\.[a-z0-9-]+)+/gi,
         // A caption starting this way means an ad; add other languages' wording here, in lower case
         AD_CAPTION_PREFIXES: ['ad from'],
+        // X's small "Ad" label in a post's header; add other languages' wording here, in lower case
+        AD_LABEL_TEXTS: ['ad'],
         // Ad links also carry X's click-tracking address parts, whatever language the page is in
         TRACKING_PARAMS: ['twclid', 'twt_id'],
         // X's own labels on ordinary posts ("Fan account") link to its help pages; these are not ads
@@ -92,6 +94,8 @@
         // Selectors
         SELECTORS: {
             EXTERNAL_LINK: 'a[href^="http"]',
+            // The header label is a link to the advertiser's own page on X, so its address is not a full web address
+            HEADER_LABEL_LINK: 'a[href^="/"]',
             // The whole timeline cell; quoted posts have their own frame and must not count as a cell
             POST_CELL: '[role="link"][data-href]:not([data-slot="embedded-tweet-frame"])',
             ARTICLE: 'article',
@@ -224,6 +228,10 @@
                 if (text) pieces.push(text);
             }
             return pieces.join(' ');
+        },
+
+        isAdLabel(text) {
+            return CONFIG.AD_LABEL_TEXTS.includes(text.trim().toLowerCase());
         },
 
         isAdCaption(text) {
@@ -697,6 +705,9 @@
                 cell.classList.add(this.presentationClass(finding.level));
                 Logger.log('Detect', `Flagged a post as "${finding.level}" (${finding.site || 'unknown site'}).`);
             }
+            // A finding from the "Ad" label knows no site; fill it in when a later link names one
+            const needsSite = current === finding.level && !cell.getAttribute(attributes.SITE) && finding.site;
+            if (needsSite) cell.setAttribute(attributes.SITE, finding.site);
             // Runs every time so parts X removed while re-rendering the post are put back
             Controls.sync(cell);
         }
@@ -710,6 +721,13 @@
             const links = Array.from(scope.querySelectorAll(CONFIG.SELECTORS.EXTERNAL_LINK));
             if (scope.matches(CONFIG.SELECTORS.EXTERNAL_LINK)) links.push(scope);
             return links;
+        },
+
+        // Links whose words are exactly X's "Ad" label (the label is the whole text, so ordinary links never match)
+        collectLabelLinks(scope) {
+            const links = Array.from(scope.querySelectorAll(CONFIG.SELECTORS.HEADER_LABEL_LINK));
+            if (scope.matches(CONFIG.SELECTORS.HEADER_LABEL_LINK)) links.push(scope);
+            return links.filter(link => Utils.isAdLabel(link.textContent));
         },
 
         // A quoted post has its own article inside the main one; the main one is the post
@@ -764,9 +782,21 @@
             AdMarker.mark(cell, finding);
         },
 
+        // The label belongs to the post only when it sits in the post's own header, not a quoted post's
+        inspectLabel(anchor) {
+            if (this.isTextLink(anchor)) return;
+            const article = anchor.closest(CONFIG.SELECTORS.ARTICLE);
+            if (!article || article !== this.outermostArticle(anchor)) return;
+
+            const cell = this.findCell(anchor);
+            if (!cell || this.isOpenedPost(cell)) return;
+            AdMarker.mark(cell, { level: LEVEL.AD, site: '' });
+        },
+
         scan(scope) {
             try {
                 this.collectLinks(scope).forEach(anchor => this.inspectLink(anchor));
+                this.collectLabelLinks(scope).forEach(anchor => this.inspectLabel(anchor));
             } catch (error) {
                 Logger.error('Scan', 'Skipped part of the page because it could not be read.', error);
             }
